@@ -92,10 +92,29 @@ final class DialogBridge: @unchecked Sendable {
         let views: Set<String> = ["ColumnView", "ListView", "IconView"]
         let view = find(element, depth: 5) { views.contains(string($0, kAXIdentifierAttribute)) }
         var bar = barRect(in: element, bounds: bounds)
-        if Prefs.placement == .top, let view, let menuFrame = frame(menu), let row = topRow(over: view, under: menuFrame, bounds: bounds) { bar = row }
+        if Prefs.placement == .top, let menuFrame = frame(menu) {
+            if let row = rowAbove(menu, menuFrame, bounds: bounds) {
+                bar = row
+            } else if let view, let row = topRow(over: view, under: menuFrame, bounds: bounds) {
+                bar = row
+            }
+        }
         return FileDialog(element: element, pid: pid, frame: bounds,
                           barOffset: bar.offsetBy(dx: -bounds.minX, dy: -bounds.minY),
                           folderName: name, path: view.flatMap { folder(shownBy: $0, named: name) } ?? "")
+    }
+
+    /// The empty strip above the dialog's toolbar, about 19 pt high, as wide as the toolbar's controls: any wider and
+    /// the bar would stick out of the window's rounded corner. Nil when the toolbar is not the topmost row.
+    /// `dialogBarHeight` and `dialogOffset` (see `defaults write`) adjust it.
+    private static func rowAbove(_ menu: AXUIElement, _ menuFrame: CGRect, bounds: CGRect) -> CGRect? {
+        let gap = menuFrame.minY - bounds.minY
+        guard (16...40).contains(gap), let parent = value(menu, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+        let controls = elements(parent as! AXUIElement).compactMap(frame).filter { abs($0.midY - menuFrame.midY) < 4 && $0.width > 0 }
+        guard let left = controls.map(\.minX).min(), let right = controls.map(\.maxX).max(), right - left >= 180 else { return nil }
+        let wanted = Prefs.metric("dialogBarHeight")
+        let height = wanted > 0 ? wanted : min(28, gap - 2)
+        return CGRect(x: left, y: menuFrame.minY - 1 - height + Prefs.metric("dialogOffset"), width: right - left, height: height)
     }
 
     /// The empty strip between the dialog's toolbar and its files, about 20 pt high. Nil when there is none, or when
