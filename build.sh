@@ -27,7 +27,9 @@ cp Info.plist "$APP/Contents/Info.plist"
 
 # universal binary for macOS 13 and later
 for arch in arm64 x86_64; do
-    swiftc -O -target "$arch-apple-macos13.0" -o "$BIN-$arch" Sources/main.swift
+    swiftc -O -target "$arch-apple-macos13.0" -o "$BIN-$arch" Sources/*.swift &
+done
+for job in $(jobs -p); do wait "$job"
 done
 lipo -create "$BIN-arm64" "$BIN-x86_64" -output "$BIN"
 rm "$BIN-arm64" "$BIN-x86_64"

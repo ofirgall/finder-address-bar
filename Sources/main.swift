@@ -23,7 +23,6 @@ enum Prefs {
             "windowCornerRadius": 26.0,
             "sidebarGap": 8.0,
             "offset": 0.0,
-            "autoUpdate": true,
         ])
     }
 
@@ -35,11 +34,6 @@ enum Prefs {
     static var offset: CGFloat {
         get { CGFloat(defaults.double(forKey: "offset")) }
         set { defaults.set(Double(newValue), forKey: "offset") }
-    }
-
-    static var autoUpdate: Bool {
-        get { defaults.bool(forKey: "autoUpdate") }
-        set { defaults.set(newValue, forKey: "autoUpdate") }
     }
 
     static func metric(_ key: String) -> CGFloat { CGFloat(defaults.double(forKey: key)) }
@@ -1394,6 +1388,7 @@ final class Controller: NSObject {
     private var tickGeneration = 0
 
     private(set) var notAuthorized = false
+    private let dialogs = DialogController()
 
     func start() {
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -1404,7 +1399,12 @@ final class Controller: NSObject {
             // a click changes window order, a mouse-up often changes the folder shown
             self?.kick()
         }
-        shortcuts.onPress = { [weak self] in self?.focusFrontBar() }
+        shortcuts.onPress = { [weak self] in
+            guard let self else { return }
+            if self.dialogs.isShowing { self.dialogs.focus() } else { self.focusFrontBar() }
+        }
+        dialogs.onAction = { [weak self] action, path in self?.perform(action, on: path) }
+        dialogs.onChange = { [weak self] in self?.updateShortcuts() }
         shortcuts.onClose = { [weak self] in self?.closeFrontWindow() }
         // a cheap check of its own, 30 times a second, so a new folder shows up right after the key press or click
         Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -1414,8 +1414,11 @@ final class Controller: NSObject {
             }
         }
         tick()
-        shortcuts.isEnabled = finderIsFrontmost
+        updateShortcuts()
+        dialogs.start()
     }
+
+    private func updateShortcuts() { shortcuts.isEnabled = finderIsFrontmost || dialogs.isShowing }
 
     func refresh() { kick() }
 
@@ -1427,7 +1430,7 @@ final class Controller: NSObject {
     @objc private func activeApplicationChanged() {
         poll()
         kick()
-        shortcuts.isEnabled = finderIsFrontmost
+        updateShortcuts()
     }
 
     /// Once Finder animates a window closing or minimizing, the window server holds back every change to our
@@ -1869,205 +1872,7 @@ final class Controller: NSObject {
         NSRunningApplication(processIdentifier: finderPID)?.activate(options: [])
     }
 
-    var isEditing: Bool { bars.values.contains { $0.isEditing } }
-}
-
-// MARK: - Updates
-
-enum UpdateError: Error {
-    case noRelease, download, invalid, otherDeveloper, notWritable
-    case tool(String)
-}
-
-/// Keeps the app current from this project's GitHub releases: download, check, swap the bundle, relaunch.
-@MainActor
-final class Updater {
-    private static let latestRelease = URL(string: "https://github.com/Thominho/finder-address-bar/releases/latest")!
-    private static let downloadFormat = "https://github.com/Thominho/finder-address-bar/releases/download/%@/FinderPathBar.zip"
-
-    static var currentVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
-    }
-
-    /// After a check that could not reach GitHub: try again in 1, 5, 15 and 30 minutes, then hourly until one gets through.
-    /// Without this, a check that runs before the network is up (right after login) would wait six hours for the next one.
-    private static let retryDelays: [TimeInterval] = [60, 5 * 60, 15 * 60, 30 * 60, 60 * 60]
-
-    /// False while the user is typing in a bar; the relaunch then waits.
-    var canRestart: () -> Bool = { true }
-    private var busy = false
-    private var timer: Timer?
-    private var retry: Timer?
-    private var failedChecks = 0
-
-    func start() {
-        after(10) { [weak self] in self?.checkAutomatically() }
-        timer = Timer.scheduledTimer(withTimeInterval: 6 * 60 * 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkAutomatically() }
-        }
-    }
-
-    private func checkAutomatically() {
-        if Prefs.autoUpdate { check(manually: false) }
-    }
-
-    /// No network yet, or GitHub not answering: worth another try soon. A broken download or a folder the app
-    /// cannot write to would fail again the same way, so those wait for the regular check.
-    static func isTransient(_ error: Error) -> Bool {
-        if error is URLError { return true }
-        switch error as? UpdateError {
-        case .noRelease, .download: return true
-        default: return false
-        }
-    }
-
-    private func scheduleRetry() {
-        let delay = Self.retryDelays[min(failedChecks, Self.retryDelays.count - 1)]
-        failedChecks += 1
-        retry?.invalidate()
-        retry = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkAutomatically() }
-        }
-        NSLog("FinderPathBar: next update check in \(Int(delay / 60)) min")
-    }
-
-    /// Only a check that went all the way through resets the retries.
-    private func checkSucceeded() {
-        failedChecks = 0
-        retry?.invalidate()
-        retry = nil
-    }
-
-    /// A manual check reports its result; an automatic one stays quiet.
-    func check(manually: Bool) {
-        guard !busy else { return }
-        busy = true
-        Task {
-            defer { busy = false }
-            do {
-                let tag = try await Self.latestTag()
-                guard Self.isNewer(tag, than: Self.currentVersion) else {
-                    checkSucceeded()
-                    if manually {
-                        inform(L10n.text("You have the latest version (\(Self.currentVersion)).", "Máte nejnovější verzi (\(Self.currentVersion))."))
-                    }
-                    return
-                }
-                let app = try await Self.download(tag: tag)
-                try Self.replaceRunningApp(with: app)
-                checkSucceeded()
-                NSLog("FinderPathBar: updated to \(tag)")
-                if manually {
-                    inform(L10n.text("Updated to \(tag). The app will restart.", "Aktualizováno na \(tag). Aplikace se znovu spustí."))
-                }
-                restartWhenIdle()
-            } catch {
-                NSLog("FinderPathBar: update failed: \(error)")
-                if Prefs.autoUpdate && Self.isTransient(error) { scheduleRetry() }
-                if manually {
-                    inform(L10n.text("Could not update (\(error)).", "Aktualizace se nepovedla (\(error))."))
-                }
-            }
-        }
-    }
-
-    /// `releases/latest` redirects to `releases/tag/<tag>`.
-    private static func latestTag() async throws -> String {
-        var request = URLRequest(url: latestRelease)
-        request.httpMethod = "HEAD"
-        let (_, response) = try await URLSession.shared.data(for: request)
-        guard let url = response.url, url.path.contains("/releases/tag/") else { throw UpdateError.noRelease }
-        return url.lastPathComponent
-    }
-
-    static func isNewer(_ candidate: String, than version: String) -> Bool {
-        func numbers(_ text: String) -> [Int] {
-            text.trimmingCharacters(in: CharacterSet(charactersIn: "vV")).split(separator: ".").map { Int($0) ?? 0 }
-        }
-        let a = numbers(candidate), b = numbers(version)
-        for i in 0..<max(a.count, b.count) {
-            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
-            if x != y { return x > y }
-        }
-        return false
-    }
-
-    private static func download(tag: String) async throws -> URL {
-        guard let url = URL(string: String(format: downloadFormat, tag)) else { throw UpdateError.download }
-        let (zip, response) = try await URLSession.shared.download(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError.download }
-
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("FinderPathBar-update-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try run("/usr/bin/ditto", ["-x", "-k", zip.path, folder.path])
-        try? FileManager.default.removeItem(at: zip)
-
-        // it has to be this app, in the announced version, with an intact signature of the same developer
-        let app = folder.appendingPathComponent("FinderPathBar.app")
-        guard let bundle = Bundle(url: app), bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
-              let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-              !isNewer(tag, than: version), !isNewer(version, than: tag)
-        else { throw UpdateError.invalid }
-        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
-        if let requirement = try ownRequirement() {
-            var code: SecStaticCode?
-            guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
-                  SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), requirement) == errSecSuccess
-            else { throw UpdateError.otherDeveloper }
-        }
-        return app
-    }
-
-    /// What macOS itself recognizes this app by: its identifier and the developer who signed it.
-    /// Nil for a copy signed ad hoc (built from source, or 1.4.3 and older), which has no developer to compare with.
-    private static func ownRequirement() throws -> SecRequirement? {
-        var code: SecStaticCode?
-        var info: CFDictionary?
-        var requirement: SecRequirement?
-        guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &code) == errSecSuccess, let code,
-              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let info = info as? [CFString: Any]
-        else { throw UpdateError.otherDeveloper }
-        guard info[kSecCodeInfoTeamIdentifier] != nil else { return nil }
-        guard SecCodeCopyDesignatedRequirement(code, [], &requirement) == errSecSuccess, let requirement
-        else { throw UpdateError.otherDeveloper }
-        return requirement
-    }
-
-    private static func replaceRunningApp(with app: URL) throws {
-        let current = Bundle.main.bundleURL
-        guard FileManager.default.isWritableFile(atPath: current.deletingLastPathComponent().path) else { throw UpdateError.notWritable }
-        _ = try FileManager.default.replaceItemAt(current, withItemAt: app)
-    }
-
-    private static func run(_ tool: String, _ arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tool)
-        process.arguments = arguments
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw UpdateError.tool(tool) }
-    }
-
-    private func restartWhenIdle() {
-        guard canRestart() else {
-            after(5) { [weak self] in self?.restartWhenIdle() }
-            return
-        }
-        // a small shell outlives this process and opens the new copy once this one is gone
-        let relaunch = Process()
-        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-        relaunch.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", Bundle.main.bundleURL.path]
-        try? relaunch.run()
-        NSApp.terminate(nil)
-    }
-
-    private func inform(_ message: String) {
-        let alert = NSAlert()
-        alert.messageText = message
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
-    }
+    var isEditing: Bool { dialogs.isEditing || bars.values.contains { $0.isEditing } }
 }
 
 // MARK: - App
@@ -2075,7 +1880,6 @@ final class Updater {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let controller = Controller()
-    private let updater = Updater()
     private var statusItem: NSStatusItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -2093,8 +1897,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
         controller.start()
-        updater.canRestart = { [weak self] in !(self?.controller.isEditing ?? false) }
-        updater.start()
     }
 
     /// Asked once, on first launch, before macOS shows its own prompt about controlling Finder.
@@ -2155,6 +1957,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(L10n.text("Not allowed to control Finder – open Settings…", "Chybí oprávnění ovládat Finder – otevřít Nastavení…"), #selector(openAutomationSettings), to: menu)
             menu.addItem(.separator())
         }
+        if !DialogBridge.allowed {
+            add(L10n.text("No bar in Open and Save dialogs: allow Accessibility…", "Bez řádku v dialozích Otevřít a Uložit: povolit Zpřístupnění…"), #selector(allowDialogs), to: menu)
+            menu.addItem(.separator())
+        }
         let hint = menu.addItem(withTitle: L10n.text("Jump to the Address: ⌘L or ⌃L", "Skok do adresy: ⌘L nebo ⌃L"), action: nil, keyEquivalent: "")
         hint.isEnabled = false
         menu.addItem(.separator())
@@ -2168,8 +1974,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         add(L10n.text("Launch at Login", "Spouštět po přihlášení"), #selector(toggleLoginItem), to: menu).state = SMAppService.mainApp.status == .enabled ? .on : .off
-        add(L10n.text("Update Automatically", "Automaticky aktualizovat"), #selector(toggleAutoUpdate), to: menu).state = Prefs.autoUpdate ? .on : .off
-        add(L10n.text("Check for Updates…", "Zkontrolovat aktualizace…") + " (\(Updater.currentVersion))", #selector(checkForUpdates), to: menu)
         menu.addItem(.separator())
         add(L10n.text("Quit", "Ukončit"), #selector(quit), to: menu)
     }
@@ -2200,8 +2004,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleAutoUpdate() { Prefs.autoUpdate.toggle() }
-    @objc private func checkForUpdates() { updater.check(manually: true) }
+
+    @objc private func allowDialogs() {
+        DialogBridge.askForPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 
     @objc private func openAutomationSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
@@ -2211,6 +2020,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() { NSApp.terminate(nil) }
 }
+
+DialogDump.runIfAsked()
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

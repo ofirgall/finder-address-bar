@@ -5,7 +5,7 @@
 	<key>CFBundleExecutable</key>
 	<string>FinderPathBar</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.finderpathbar</string>
+	<string>dev.ofirgall.finderpathbar</string>
 	<key>CFBundleName</key>
 	<string>FinderPathBar</string>
 	<key>CFBundleDisplayName</key>
