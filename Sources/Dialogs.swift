@@ -89,9 +89,34 @@ final class DialogBridge: @unchecked Sendable {
         guard let bounds = frame(element), bounds.width > 0 else { return nil }
         guard let menu = find(element, depth: 3, where: { string($0, kAXIdentifierAttribute) == "where popup" }) else { return nil }
         let name = string(menu, kAXValueAttribute)
+        let views: Set<String> = ["ColumnView", "ListView", "IconView"]
+        let view = find(element, depth: 5) { views.contains(string($0, kAXIdentifierAttribute)) }
+        var bar = barRect(in: element, bounds: bounds)
+        if Prefs.placement == .top, let view, let menuFrame = frame(menu), let row = topRow(over: view, under: menuFrame, bounds: bounds) { bar = row }
         return FileDialog(element: element, pid: pid, frame: bounds,
-                          barOffset: barRect(in: element, bounds: bounds).offsetBy(dx: -bounds.minX, dy: -bounds.minY),
-                          folderName: name, path: folder(shownBy: element, named: name) ?? "")
+                          barOffset: bar.offsetBy(dx: -bounds.minX, dy: -bounds.minY),
+                          folderName: name, path: view.flatMap { folder(shownBy: $0, named: name) } ?? "")
+    }
+
+    /// The empty strip between the dialog's toolbar and its files, about 20 pt high. Nil when there is none, or when
+    /// something else sits between the two.
+    private static func topRow(over view: AXUIElement, under toolbar: CGRect, bounds: CGRect) -> CGRect? {
+        // the files scroll inside this one; the view itself can be larger than what is seen of it
+        var area = view
+        if string(view, kAXRoleAttribute) == kAXBrowserRole {
+            guard let inner = elements(view).first(where: { string($0, kAXRoleAttribute) == kAXScrollAreaRole }) else { return nil }
+            area = inner
+        } else {
+            for _ in 0..<4 where string(area, kAXRoleAttribute) != kAXScrollAreaRole {
+                guard let parent = value(area, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+                area = parent as! AXUIElement
+            }
+        }
+        guard string(area, kAXRoleAttribute) == kAXScrollAreaRole, let files = frame(area) else { return nil }
+        let gap = files.minY - toolbar.maxY, width = min(files.maxX, bounds.maxX) - files.minX
+        guard (18...40).contains(gap), width >= 180 else { return nil }
+        let height = min(28, gap - 1)
+        return CGRect(x: files.minX, y: files.minY - height, width: width, height: height)
     }
 
     /// The free stretch of the row with the Cancel button. If other buttons (New Folder, Options) leave too little
@@ -122,12 +147,10 @@ final class DialogBridge: @unchecked Sendable {
 
     /// Items carry a reference to their file, so the folder is known exactly. It has to agree with the name in the
     /// dialog's folder menu; in Recents and search results it does not, and no path is better than a wrong one.
-    private static func folder(shownBy dialog: AXUIElement, named name: String) -> String? {
+    private static func folder(shownBy view: AXUIElement, named name: String) -> String? {
         func agrees(_ path: String) -> Bool {
             name == (path as NSString).lastPathComponent || name == FileManager.default.displayName(atPath: path)
         }
-        let views: Set<String> = ["ColumnView", "ListView", "IconView"]
-        guard let view = find(dialog, depth: 5, where: { views.contains(string($0, kAXIdentifierAttribute)) }) else { return nil }
         let columns = elements(view, "AXColumns")
         guard string(view, kAXRoleAttribute) == kAXBrowserRole, !columns.isEmpty else {
             return firstFile(in: view, depth: 5).map { ($0 as NSString).deletingLastPathComponent }.flatMap { agrees($0) ? $0 : nil }
